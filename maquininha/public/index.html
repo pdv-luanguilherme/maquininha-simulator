@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Tostão · Maquininha simulada</title>
+  <link rel="stylesheet" href="/maquininha.css">
+</head>
+<body>
+  <main class="device">
+    <header class="brand"><b>tostão</b><span>SIMULADOR · SEM VALOR REAL</span></header>
+    <section class="screen" aria-live="polite">
+      <div class="status"><span id="merchant">Desconectado</span><span id="operator"></span></div>
+      <div id="view" class="view">Ligando...</div>
+    </section>
+    <section class="keypad" id="keypad" aria-label="Teclado">
+      <button data-key="1">1</button><button data-key="2">2</button><button data-key="3">3</button>
+      <button data-key="4">4</button><button data-key="5">5</button><button data-key="6">6</button>
+      <button data-key="7">7</button><button data-key="8">8</button><button data-key="9">9</button>
+      <button data-key="00">00</button><button data-key="0">0</button><span></span>
+      <button class="cancel" data-key="cancel">Cancela</button>
+      <button class="clear" data-key="clear">Corrige</button>
+      <button class="enter" data-key="enter">Entra</button>
+    </section>
+  </main>
+  <script src="/maquininha.js"></script>
+</body>
+</html>

@@ -1,0 +1,962 @@
+diff --git a/maquininha/README.md b/maquininha/README.md
+new file mode 100644
+index 0000000..301644c
+--- /dev/null
++++ b/maquininha/README.md
+@@ -0,0 +1,24 @@
++# Tostão, a maquininha simulada
++
++Aplicação independente. Usa o mesmo banco, os mesmos usuários e as mesmas
++partidas do Supermercado Simulator, com tela e endereço próprios.
++Nenhum dinheiro e nenhum dado de cartão.
++
++## Banco
++Execute `maquininha/sql/001_maquininha.sql` no SQL Editor do Supabase.
++
++## Local
++Na raiz: `npm install`. Depois: `cd maquininha && npm run dev`
++(http://127.0.0.1:3100). Usa o `.env.local` da raiz.
++
++## Vercel (segundo projeto, mesmo repositório)
++1. Add New > Project > o mesmo repositório.
++2. Root Directory: `maquininha`.
++3. Mantenha ligado "Include source files outside of the Root Directory".
++4. Variáveis: `SUPABASE_URL` e `SUPABASE_SECRET_KEY` (as mesmas do projeto principal).
++
++## Regras da simulação
++- Senha de teste: 1234 (conferida no aparelho, nunca enviada).
++- Pede senha na inserção e na aproximação acima de R$ 200,00.
++- Valor terminado em ,51 é recusado; três senhas erradas também.
++- Só administrador da partida (ou global) vincula e desvincula o aparelho.
+diff --git a/maquininha/api/login.js b/maquininha/api/login.js
+new file mode 100644
+index 0000000..7c9102f
+--- /dev/null
++++ b/maquininha/api/login.js
+@@ -0,0 +1,3 @@
++'use strict';
++// Mesmo login do sistema principal: mesmos usuarios e sessoes.
++module.exports = require('../../api/auth/login');
+diff --git a/maquininha/api/logout.js b/maquininha/api/logout.js
+new file mode 100644
+index 0000000..92449b1
+--- /dev/null
++++ b/maquininha/api/logout.js
+@@ -0,0 +1,2 @@
++'use strict';
++module.exports = require('../../api/auth/logout');
+diff --git a/maquininha/api/terminal.js b/maquininha/api/terminal.js
+new file mode 100644
+index 0000000..dd26f3e
+--- /dev/null
++++ b/maquininha/api/terminal.js
+@@ -0,0 +1,91 @@
++'use strict';
++
++// GET  /api/terminal                                  estado do aparelho
++// POST /api/terminal { action: 'link', supermarketId } somente admin da partida
++// POST /api/terminal { action: 'unlink' }              somente admin da partida
++
++const crypto = require('crypto');
++const { db } = require('../../lib/db');
++const { json, readJson } = require('../../lib/http');
++const { getSessionUser, hashToken } = require('../../lib/auth');
++const { listSupermarkets, isUuid } = require('../../lib/supermarkets');
++const { resolveTerminal, terminalCookie, canManage } = require('../lib/terminal');
++
++async function state(res, user, current) {
++  const base = { user: { username: user.username } };
++
++  if (!current.terminal) {
++    const linkable = (await listSupermarkets(user))
++      .filter((s) => canManage(s.role) && (s.status === 'active' || s.status === 'paused'))
++      .map((s) => ({ id: s.id, name: s.name }));
++    return json(res, 200, { ...base, terminal: null, linkable });
++  }
++  // Sem acesso a partida vinculada: nao revela qual e.
++  if (!current.role) return json(res, 200, { ...base, terminal: { denied: true } });
++
++  return json(res, 200, {
++    ...base,
++    terminal: {
++      code: current.terminal.code,
++      supermarket: current.supermarket.name,
++      active: current.supermarket.status === 'active',
++      canUnlink: canManage(current.role)
++    }
++  });
++}
++
++module.exports = async function handler(req, res) {
++  if (req.method !== 'GET' && req.method !== 'POST') {
++    res.setHeader('Allow', 'GET, POST');
++    return json(res, 405, { error: 'Método não permitido.' });
++  }
++
++  try {
++    const user = await getSessionUser(req);
++    if (!user) return json(res, 401, { error: 'Não autenticado.' });
++    const current = await resolveTerminal(req, user);
++    if (req.method === 'GET') return await state(res, user, current);
++
++    let body;
++    try {
++      body = await readJson(req);
++    } catch (err) {
++      return json(res, 400, { error: 'Dados inválidos.' });
++    }
++
++    if (body.action === 'unlink') {
++      if (!current.terminal || !canManage(current.role)) {
++        return json(res, 403, { error: 'Somente um administrador desta partida pode desvincular.' });
++      }
++      const { error } = await db().from('card_terminals')
++        .update({ revoked_at: new Date().toISOString() }).eq('id', current.terminal.id);
++      if (error) throw new Error(`desvincular: ${error.message}`);
++      res.setHeader('Set-Cookie', terminalCookie(req, ''));
++      return json(res, 200, { ok: true });
++    }
++
++    if (body.action !== 'link' || !isUuid(body.supermarketId)) {
++      return json(res, 400, { error: 'Pedido inválido.' });
++    }
++    if (current.terminal) return json(res, 409, { error: 'Este aparelho já está vinculado.' });
++
++    const target = (await listSupermarkets(user)).find((s) => s.id === body.supermarketId);
++    if (!target || !canManage(target.role) || !['active', 'paused'].includes(target.status)) {
++      return json(res, 403, { error: 'Você não pode vincular o aparelho a essa partida.' });
++    }
++
++    const token = crypto.randomBytes(32).toString('base64url');
++    const { error } = await db().from('card_terminals').insert({
++      supermarket_id: target.id,
++      code: `TS-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
++      token_hash: hashToken(token),
++      linked_by: user.id
++    });
++    if (error) throw new Error(`vincular: ${error.message}`);
++    res.setHeader('Set-Cookie', terminalCookie(req, token));
++    return json(res, 200, { ok: true });
++  } catch (err) {
++    console.error('[maquininha/terminal]', err.message);
++    return json(res, 500, { error: 'Falha interna. Confira se o SQL da maquininha foi executado.' });
++  }
++};
+diff --git a/maquininha/api/transactions.js b/maquininha/api/transactions.js
+new file mode 100644
+index 0000000..e8a2882
+--- /dev/null
++++ b/maquininha/api/transactions.js
+@@ -0,0 +1,123 @@
++'use strict';
++
++// GET  /api/transactions[?page]   historico da partida vinculada
++// POST /api/transactions { requestId, amountCents, mode, entry, pin, cancel }
++//
++// SIMULACAO. Nao existe dado de cartao. A senha ficticia e conferida no
++// proprio aparelho e NUNCA e enviada: chega so 'ok', 'wrong' ou 'none'.
++// Valor terminado em ,51 e recusado (regra de teste). O resto e aprovado.
++
++const crypto = require('crypto');
++const { db } = require('../../lib/db');
++const { json, readJson } = require('../../lib/http');
++const { getSessionUser } = require('../../lib/auth');
++const { isUuid } = require('../../lib/supermarkets');
++const { resolveTerminal } = require('../lib/terminal');
++
++const PAGE_SIZE = 8;
++const MAX_CENTS = 99999999;
++const PIN_ABOVE_CENTS = 20000; // aproximacao acima de R$ 200,00 pede senha
++const FIELDS = 'id, nsu, amount_cents, mode, entry, pin_used, status, reason, auth_code, ' +
++  'operator_name, terminal_code, merchant_name, created_at';
++
++function decide({ amountCents, entry, pin, cancel }) {
++  if (cancel) return { status: 'cancelled', reason: 'Cancelada pelo operador', pinUsed: false };
++  const needsPin = entry === 'insert' || amountCents > PIN_ABOVE_CENTS;
++  if (needsPin && pin === 'wrong') return { status: 'declined', reason: 'Senha incorreta', pinUsed: true };
++  if (needsPin && pin !== 'ok') return null;
++  if (amountCents % 100 === 51) return { status: 'declined', reason: 'Saldo insuficiente', pinUsed: needsPin };
++  return { status: 'approved', reason: null, pinUsed: needsPin };
++}
++
++async function byRequest(storeId, requestId) {
++  const { data, error } = await db().from('card_transactions').select(FIELDS)
++    .eq('supermarket_id', storeId).eq('request_id', requestId).maybeSingle();
++  if (error) throw new Error(`ler operacao: ${error.message}`);
++  return data;
++}
++
++async function process_(res, user, current, body) {
++  const { requestId, amountCents, mode, entry, pin, cancel } = body;
++  if (!isUuid(requestId) || !Number.isInteger(amountCents) || amountCents < 1 || amountCents > MAX_CENTS
++      || !['credit', 'debit'].includes(mode) || !['contactless', 'insert'].includes(entry)) {
++    return json(res, 400, { error: 'Dados da operação inválidos.' });
++  }
++  const storeId = current.supermarket.id;
++
++  // Reenvio (ex.: queda de rede) devolve o mesmo resultado.
++  const replay = (row) => (row.amount_cents === amountCents && row.mode === mode && row.entry === entry
++    ? json(res, 200, { transaction: row })
++    : json(res, 409, { error: 'Operação já registrada. Confira o histórico.' }));
++  const existing = await byRequest(storeId, requestId);
++  if (existing) return replay(existing);
++
++  if (current.supermarket.status !== 'active') {
++    return json(res, 409, { error: 'A partida não está ativa.' });
++  }
++  const result = decide({ amountCents, entry, pin, cancel: cancel === true });
++  if (!result) return json(res, 400, { error: 'Essa operação exige a senha de teste.' });
++
++  const { data, error } = await db().from('card_transactions').insert({
++    supermarket_id: storeId,
++    terminal_id: current.terminal.id,
++    terminal_code: current.terminal.code,
++    merchant_name: current.supermarket.name,
++    user_id: user.id,
++    operator_name: user.username,
++    amount_cents: amountCents,
++    mode,
++    entry,
++    pin_used: result.pinUsed,
++    status: result.status,
++    reason: result.reason,
++    auth_code: result.status === 'approved' ? String(crypto.randomInt(0, 1000000)).padStart(6, '0') : null,
++    request_id: requestId
++  }).select(FIELDS).single();
++
++  if (error) {
++    if (error.code === '23505') {
++      const row = await byRequest(storeId, requestId);
++      if (row) return replay(row);
++    }
++    throw new Error(`gravar operacao: ${error.message}`);
++  }
++  return json(res, 200, { transaction: data });
++}
++
++module.exports = async function handler(req, res) {
++  if (req.method !== 'GET' && req.method !== 'POST') {
++    res.setHeader('Allow', 'GET, POST');
++    return json(res, 405, { error: 'Método não permitido.' });
++  }
++
++  try {
++    const user = await getSessionUser(req);
++    if (!user) return json(res, 401, { error: 'Não autenticado.' });
++    const current = await resolveTerminal(req, user);
++    if (!current.terminal || !current.role) {
++      return json(res, 403, { error: 'Aparelho sem vínculo ou usuário sem acesso à partida.' });
++    }
++
++    if (req.method === 'POST') {
++      let body;
++      try {
++        body = await readJson(req);
++      } catch (err) {
++        return json(res, 400, { error: 'Dados inválidos.' });
++      }
++      return await process_(res, user, current, body);
++    }
++
++    const params = new URL(req.url, 'http://local').searchParams;
++    const page = Math.min(Math.max(parseInt(params.get('page'), 10) || 1, 1), 10000);
++    const { data, error, count } = await db().from('card_transactions').select(FIELDS, { count: 'exact' })
++      .eq('supermarket_id', current.supermarket.id)
++      .order('nsu', { ascending: false })
++      .range((page - 1) * PAGE_SIZE, page * PAGE_SIZE - 1);
++    if (error && error.code !== 'PGRST103') throw new Error(`historico: ${error.message}`);
++    return json(res, 200, { transactions: data || [], total: count || 0, page, pageSize: PAGE_SIZE });
++  } catch (err) {
++    console.error('[maquininha/transactions]', err.message);
++    return json(res, 500, { error: 'Falha interna. Consulte o histórico antes de repetir.' });
++  }
++};
+diff --git a/maquininha/lib/terminal.js b/maquininha/lib/terminal.js
+new file mode 100644
+index 0000000..0b1fde8
+--- /dev/null
++++ b/maquininha/lib/terminal.js
+@@ -0,0 +1,39 @@
++'use strict';
++
++// Vinculo aparelho <-> partida. O aparelho guarda um token em cookie
++// HttpOnly; o banco guarda so o hash. A partida NUNCA vem do navegador
++// durante a operacao.
++
++const { db } = require('../../lib/db');
++const { parseCookies, hashToken } = require('../../lib/auth');
++const { loadSupermarket, accessRole } = require('../../lib/supermarkets');
++
++const COOKIE = 'mq_terminal';
++const ONE_YEAR = 365 * 24 * 3600;
++
++// Sem Domain: o vinculo vale somente no endereco da maquininha.
++function terminalCookie(req, token) {
++  const https = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
++  return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${token ? ONE_YEAR : 0}${https ? '; Secure' : ''}`;
++}
++
++// { terminal: null }                        aparelho sem vinculo
++// { terminal, supermarket, role }           role null = usuario sem acesso
++async function resolveTerminal(req, user) {
++  const token = parseCookies(req)[COOKIE];
++  if (!token || token.length > 200) return { terminal: null };
++
++  const { data, error } = await db().from('card_terminals')
++    .select('id, code, supermarket_id, revoked_at')
++    .eq('token_hash', hashToken(token)).maybeSingle();
++  if (error) throw new Error(`ler terminal: ${error.message}`);
++  if (!data || data.revoked_at) return { terminal: null };
++
++  const supermarket = await loadSupermarket(data.supermarket_id);
++  if (!supermarket) return { terminal: null };
++  return { terminal: data, supermarket, role: await accessRole(user, supermarket.id) };
++}
++
++const canManage = (role) => role === 'admin' || role === 'global_admin';
++
++module.exports = { resolveTerminal, terminalCookie, canManage };
+diff --git a/maquininha/package.json b/maquininha/package.json
+new file mode 100644
+index 0000000..6211027
+--- /dev/null
++++ b/maquininha/package.json
+@@ -0,0 +1,12 @@
++{
++  "name": "tostao-maquininha",
++  "version": "0.1.0",
++  "private": true,
++  "description": "Maquininha de cartao simulada, aplicacao independente",
++  "scripts": {
++    "dev": "node server.js",
++    "check": "node --check server.js && node --check lib/terminal.js && node --check api/terminal.js && node --check api/transactions.js && node --check api/login.js && node --check api/logout.js && node --check public/maquininha.js",
++    "test": "node --test test/api.test.js"
++  },
++  "engines": { "node": ">=20" }
++}
+diff --git a/maquininha/public/index.html b/maquininha/public/index.html
+new file mode 100644
+index 0000000..f14dcb6
+--- /dev/null
++++ b/maquininha/public/index.html
+@@ -0,0 +1,29 @@
++<!DOCTYPE html>
++<html lang="pt-BR">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <meta name="robots" content="noindex">
++  <title>Tostão · Maquininha simulada</title>
++  <link rel="stylesheet" href="/maquininha.css">
++</head>
++<body>
++  <main class="device">
++    <header class="brand"><b>tostão</b><span>SIMULADOR · SEM VALOR REAL</span></header>
++    <section class="screen" aria-live="polite">
++      <div class="status"><span id="merchant">Desconectado</span><span id="operator"></span></div>
++      <div id="view" class="view">Ligando...</div>
++    </section>
++    <section class="keypad" id="keypad" aria-label="Teclado">
++      <button data-key="1">1</button><button data-key="2">2</button><button data-key="3">3</button>
++      <button data-key="4">4</button><button data-key="5">5</button><button data-key="6">6</button>
++      <button data-key="7">7</button><button data-key="8">8</button><button data-key="9">9</button>
++      <button data-key="00">00</button><button data-key="0">0</button><span></span>
++      <button class="cancel" data-key="cancel">Cancela</button>
++      <button class="clear" data-key="clear">Corrige</button>
++      <button class="enter" data-key="enter">Entra</button>
++    </section>
++  </main>
++  <script src="/maquininha.js"></script>
++</body>
++</html>
+diff --git a/maquininha/public/maquininha.css b/maquininha/public/maquininha.css
+new file mode 100644
+index 0000000..fd4b886
+--- /dev/null
++++ b/maquininha/public/maquininha.css
+@@ -0,0 +1,43 @@
++:root { --body: #1c1a22; --edge: #34303f; --lcd: #f7f2e7; --ink: #221c2e; --mute: #746d80; --accent: #6b3fd4; --ok: #137a48; --no: #b3261e; --warn: #e6a100; }
++* { box-sizing: border-box; margin: 0; }
++body { min-height: 100vh; display: grid; place-items: center; padding: 16px; background: radial-gradient(circle at 50% 0, #4a3a6b, #100e16 70%); font-family: "Trebuchet MS", "Segoe UI", sans-serif; color: var(--ink); }
++.device { width: min(370px, 100%); background: var(--body); border: 2px solid var(--edge); border-radius: 36px 36px 48px 48px; padding: 16px 18px 24px; box-shadow: 0 30px 60px #0009, inset 0 2px 0 #ffffff22; }
++.brand { display: flex; justify-content: space-between; align-items: baseline; color: #fff; padding: 0 6px 10px; }
++.brand b { font-size: 1.5rem; letter-spacing: -1px; }
++.brand span { font-size: .62rem; color: #c9b8f5; letter-spacing: 1px; }
++.screen { background: var(--lcd); border-radius: 14px; height: 420px; display: flex; flex-direction: column; overflow: hidden; }
++.status { display: flex; justify-content: space-between; gap: 8px; background: var(--ink); color: var(--lcd); font-size: .72rem; padding: 6px 10px; }
++.view { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; text-align: center; }
++h1 { font-size: 1.05rem; }
++p { font-size: .84rem; color: var(--mute); }
++.amount { font: 700 2.2rem/1.3 "Courier New", monospace; }
++.dots { font-size: 2rem; letter-spacing: 12px; min-height: 2.6rem; }
++.view button, .view input, .view select { font: inherit; border-radius: 10px; padding: 11px; border: 2px solid var(--ink); background: transparent; color: var(--ink); width: 100%; }
++.view button { cursor: pointer; font-weight: 700; flex-shrink: 0; }
++.view button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
++.view button.link { border: 0; text-decoration: underline; padding: 6px; }
++.view label { font-size: .75rem; text-align: left; display: grid; gap: 4px; }
++.row { display: flex; gap: 8px; }
++.error { color: var(--no); font-weight: 700; }
++.approved { color: var(--ok); }
++.declined, .cancelled { color: var(--no); }
++.waves { font-size: 2.6rem; animation: pulse 1s ease-in-out infinite; }
++@keyframes pulse { 50% { opacity: .25; } }
++.view button.item { display: flex; justify-content: space-between; gap: 6px; text-align: left; border-width: 1px; font-size: .78rem; padding: 8px; }
++.receipt { font: .78rem/1.6 "Courier New", monospace; background: #fff; border: 1px dashed var(--mute); padding: 10px; text-align: left; }
++.receipt strong { display: block; text-align: center; }
++.keypad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; margin-top: 16px; }
++.keypad button { font: 700 1.15rem "Trebuchet MS", sans-serif; color: #fff; background: var(--edge); border: 0; border-bottom: 4px solid #0007; border-radius: 12px; padding: 11px 0; cursor: pointer; }
++.keypad button:active { transform: translateY(2px); border-bottom-width: 2px; }
++.keypad .cancel, .keypad .clear, .keypad .enter { font-size: .85rem; }
++.keypad .cancel { background: var(--no); }
++.keypad .clear { background: var(--warn); color: var(--ink); }
++.keypad .enter { background: var(--ok); }
++button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid var(--warn); outline-offset: 2px; }
++@media (prefers-reduced-motion: reduce) { .waves { animation: none; } }
++@media print {
++  body { background: #fff; display: block; min-height: 0; }
++  .device, .screen, .view { all: unset; display: block; }
++  .brand, .status, .keypad, .view > :not(.receipt) { display: none !important; }
++  .receipt { max-width: 80mm; border: 0; }
++}
+diff --git a/maquininha/public/maquininha.js b/maquininha/public/maquininha.js
+new file mode 100644
+index 0000000..1dd94cc
+--- /dev/null
++++ b/maquininha/public/maquininha.js
+@@ -0,0 +1,256 @@
++'use strict';
++
++const view = document.getElementById('view');
++const money = (cents) => (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
++const MODE = { credit: 'Crédito', debit: 'Débito' };
++const ENTRY = { contactless: 'Aproximação', insert: 'Inserção' };
++const STATUS = { approved: 'APROVADA', declined: 'RECUSADA', cancelled: 'CANCELADA' };
++const TEST_PIN = '1234'; // ficticia; nunca sai do aparelho
++const PIN_ABOVE_CENTS = 20000;
++
++let keys = {};   // acoes das teclas fisicas na tela atual
++let sale = null; // operacao em andamento
++let terminal = null;
++let screenId = 0;
++
++function el(tag, text, className) {
++  const node = document.createElement(tag);
++  if (text !== undefined) node.textContent = text;
++  if (className) node.className = className;
++  return node;
++}
++
++function button(label, action, className) {
++  const node = el('button', label, className);
++  node.type = 'button';
++  node.addEventListener('click', action);
++  return node;
++}
++
++function show(nodes, actions = {}) {
++  screenId += 1;
++  keys = actions;
++  view.replaceChildren(...nodes.filter(Boolean));
++}
++
++async function api(url, body) {
++  const response = await fetch(url, body === undefined ? undefined : {
++    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
++  });
++  const data = await response.json().catch(() => ({}));
++  if (!response.ok) {
++    const error = new Error(data.error || 'Falha na comunicação.');
++    error.status = response.status;
++    throw error;
++  }
++  return data;
++}
++
++function fail(err, retry) {
++  if (err.status === 401) return login();
++  return show([el('h1', 'Não foi possível'), el('p', err.message, 'error'),
++    button('Tentar de novo', retry || boot, 'primary'), button('Menu', boot, 'link')], { cancel: boot });
++}
++
++function header(merchant, operator) {
++  document.getElementById('merchant').textContent = merchant;
++  document.getElementById('operator').textContent = operator;
++}
++
++async function logout() {
++  await api('/api/logout', {}).catch(() => {});
++  login();
++}
++
++function login(message) {
++  sale = null;
++  header('Desconectado', '');
++  const user = el('input');
++  user.autocomplete = 'username';
++  const pass = el('input');
++  pass.type = 'password';
++  pass.autocomplete = 'current-password';
++  const enter = async () => {
++    try {
++      await api('/api/login', { username: user.value, password: pass.value });
++      await boot();
++    } catch (err) {
++      login(err.message);
++    }
++  };
++  const userLabel = el('label', 'Usuário');
++  userLabel.append(user);
++  const passLabel = el('label', 'Senha da sua conta');
++  passLabel.append(pass);
++  show([el('h1', 'Identificação do operador'), userLabel, passLabel,
++    message && el('p', message, 'error'), button('Entrar', enter, 'primary')], { enter });
++  user.focus();
++}
++
++async function boot() {
++  sale = null;
++  try {
++    const data = await api('/api/terminal');
++    terminal = data.terminal;
++    if (!terminal) return link(data);
++    if (terminal.denied) {
++      header('Aparelho vinculado', data.user.username);
++      return show([el('h1', 'Acesso negado'), el('p', 'Este aparelho pertence a uma partida da qual você não participa.'),
++        button('Sair', logout, 'primary')], { cancel: logout });
++    }
++    header(terminal.supermarket, `${data.user.username} · ${terminal.code}`);
++    return menu();
++  } catch (err) {
++    return fail(err);
++  }
++}
++
++function link(data) {
++  header('Sem vínculo', data.user.username);
++  if (!data.linkable.length) {
++    return show([el('h1', 'Aparelho sem vínculo'), el('p', 'Peça a um administrador da partida para entrar aqui e vincular a maquininha.'),
++      button('Sair', logout, 'primary')], { cancel: logout });
++  }
++  const select = el('select');
++  select.append(...data.linkable.map((s) => new Option(s.name, s.id)));
++  const confirm = () => api('/api/terminal', { action: 'link', supermarketId: select.value }).then(boot, fail);
++  return show([el('h1', 'Vincular maquininha'), el('p', 'Todas as operações serão registradas nesta partida.'),
++    select, button('Vincular', confirm, 'primary'), button('Sair', logout, 'link')], { enter: confirm, cancel: logout });
++}
++
++function menu() {
++  sale = null;
++  const unlink = () => show([el('h1', 'Desvincular este aparelho?'), el('p', 'O histórico da partida é mantido.'),
++    button('Desvincular', () => api('/api/terminal', { action: 'unlink' }).then(boot, fail), 'primary'),
++    button('Voltar', menu)], { cancel: menu });
++  show([
++    !terminal.active && el('p', 'Partida não está ativa: somente consulta.', 'error'),
++    terminal.active && button('Nova venda', () => amount(0), 'primary'),
++    button('Histórico e comprovantes', () => history(1)),
++    terminal.canUnlink && button('Desvincular aparelho', unlink, 'link'),
++    button('Sair', logout, 'link')
++  ], terminal.active ? { enter: () => amount(0) } : {});
++}
++
++function amount(cents) {
++  const next = () => { if (cents > 0) mode(cents); };
++  const type = (digits) => { const value = Number(`${cents}${digits}`); if (value <= 99999999) amount(value); };
++  show([el('h1', 'Valor da venda'), el('div', money(cents), 'amount'), el('p', 'Digite no teclado e tecle Entra.'),
++    el('p', 'Teste: valor terminado em ,51 é recusado.'), button('Voltar', menu, 'link')],
++  { digit: type, clear: () => amount(Math.floor(cents / 10)), enter: next, cancel: menu });
++}
++
++function mode(cents) {
++  const pick = (value) => entry(cents, value);
++  show([el('div', money(cents), 'amount'), el('h1', 'Forma de pagamento'),
++    button('Crédito', () => pick('credit'), 'primary'), button('Débito', () => pick('debit'), 'primary'),
++    button('Voltar', () => amount(cents), 'link')], { cancel: menu });
++}
++
++function entry(cents, chosen) {
++  const start = (how) => {
++    sale = { requestId: crypto.randomUUID(), amountCents: cents, mode: chosen, entry: how, pin: 'none' };
++    card();
++  };
++  show([el('div', money(cents), 'amount'), el('h1', `${MODE[chosen]}: como será o cartão?`),
++    button('Aproximação', () => start('contactless'), 'primary'), button('Inserção', () => start('insert'), 'primary'),
++    button('Voltar', () => mode(cents), 'link')], { cancel: menu });
++}
++
++function cancelSale() {
++  send({ ...sale, cancel: true });
++}
++
++function card() {
++  const next = () => (sale.entry === 'insert' || sale.amountCents > PIN_ABOVE_CENTS ? pin('', 0) : send(sale));
++  const contactless = sale.entry === 'contactless';
++  show([el('div', money(sale.amountCents), 'amount'), el('div', contactless ? ')))' : '▭ ↓', 'waves'),
++    el('h1', contactless ? 'Aproxime o cartão' : 'Insira o cartão'),
++    button(contactless ? 'Simular aproximação' : 'Simular inserção', next, 'primary'),
++    button('Cancelar venda', cancelSale, 'link')], { enter: next, cancel: cancelSale });
++}
++
++function pin(typed, errors) {
++  const confirm = () => {
++    if (typed.length < 4) return;
++    if (typed === TEST_PIN) return send({ ...sale, pin: 'ok' });
++    if (errors >= 2) return send({ ...sale, pin: 'wrong' });
++    return pin('', errors + 1);
++  };
++  show([el('h1', 'Senha de teste'), el('p', `Use ${TEST_PIN}. Nunca digite uma senha real.`),
++    el('div', '●'.repeat(typed.length), 'dots'),
++    errors > 0 && el('p', `Senha incorreta. Tentativas restantes: ${3 - errors}`, 'error'),
++    button('Cancelar venda', cancelSale, 'link')],
++  { digit: (d) => pin((typed + d).slice(0, 4), errors), clear: () => pin(typed.slice(0, -1), errors), enter: confirm, cancel: cancelSale });
++}
++
++async function send(payload) {
++  show([el('div', '•••', 'waves'), el('h1', 'Processando...')]);
++  const current = screenId;
++  try {
++    const [{ transaction }] = await Promise.all([api('/api/transactions', payload),
++      new Promise((resolve) => setTimeout(resolve, 900))]);
++    if (current === screenId) result(transaction);
++  } catch (err) {
++    if (current === screenId) fail(err, () => send(payload)); // mesmo requestId: nao duplica
++  }
++}
++
++function result(t) {
++  sale = null;
++  show([el('h1', STATUS[t.status], t.status), el('div', money(t.amount_cents), 'amount'),
++    el('p', t.reason || `Autorização ${t.auth_code}`),
++    button('Ver comprovante', () => receipt(t, menu), 'primary'), button('Menu', menu)], { enter: menu, cancel: menu });
++}
++
++function receipt(t, back) {
++  const paper = el('div', undefined, 'receipt');
++  paper.append(el('strong', 'TOSTÃO · COMPROVANTE SIMULADO'), el('strong', 'SEM VALOR FINANCEIRO'),
++    ...[t.merchant_name, `Terminal ${t.terminal_code}`, `NSU ${t.nsu}`,
++      new Date(t.created_at).toLocaleString('pt-BR'), `${MODE[t.mode]} · ${ENTRY[t.entry]}`,
++      `Valor: ${money(t.amount_cents)}`, `Situação: ${STATUS[t.status]}`,
++      t.reason || `Autorização: ${t.auth_code}`, t.pin_used && 'Com senha de teste', `Operador: ${t.operator_name}`]
++      .filter(Boolean).map((line) => el('div', line)));
++  show([paper, button('Imprimir', () => window.print(), 'primary'), button('Voltar', back)], { cancel: back });
++}
++
++async function history(page) {
++  try {
++    const data = await api(`/api/transactions?page=${page}`);
++    const last = Math.max(1, Math.ceil(data.total / data.pageSize));
++    const items = data.transactions.map((t) => {
++      const item = button('', () => receipt(t, () => history(page)), 'item');
++      item.append(el('span', `${new Date(t.created_at).toLocaleString('pt-BR')} · ${MODE[t.mode]}`),
++        el('span', `${money(t.amount_cents)} ${STATUS[t.status]}`, t.status));
++      return item;
++    });
++    const nav = el('div', undefined, 'row');
++    if (page > 1) nav.append(button('Anterior', () => history(page - 1)));
++    if (page < last) nav.append(button('Próxima', () => history(page + 1)));
++    show([el('h1', 'Histórico'), !items.length && el('p', 'Nenhuma operação registrada.'), ...items,
++      items.length > 0 && el('p', `Página ${page} de ${last}`), nav, button('Voltar', menu)], { cancel: menu });
++  } catch (err) {
++    fail(err, () => history(page));
++  }
++}
++
++function press(key) {
++  if (/^\d+$/.test(key)) {
++    if (keys.digit) keys.digit(key);
++  } else if (keys[key]) keys[key]();
++}
++
++for (const key of document.querySelectorAll('[data-key]')) {
++  key.addEventListener('click', () => { key.blur(); press(key.dataset.key); });
++}
++document.addEventListener('keydown', (event) => {
++  if (event.target.matches('input, select')) {
++    if (event.key === 'Enter') { event.preventDefault(); press('enter'); }
++    return;
++  }
++  if (event.key === 'Enter' && event.target.matches('button')) return; // o proprio botao trata
++  const key = { Enter: 'enter', Backspace: 'clear', Escape: 'cancel' }[event.key] || (/^\d$/.test(event.key) ? event.key : null);
++  if (key) { event.preventDefault(); press(key); }
++});
++
++boot().catch(fail);
+diff --git a/maquininha/server.js b/maquininha/server.js
+new file mode 100644
+index 0000000..89eff8c
+--- /dev/null
++++ b/maquininha/server.js
+@@ -0,0 +1,40 @@
++'use strict';
++
++// Servidor local da maquininha (porta propria). Na Vercel nao e usado.
++// Uso, dentro de maquininha/:  npm run dev  ->  http://127.0.0.1:3100
++
++const http = require('http');
++const fs = require('fs');
++const path = require('path');
++
++for (const name of ['../.env.local', '../.env']) {
++  const file = path.join(__dirname, name);
++  if (!fs.existsSync(file)) continue;
++  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
++    const match = /^\s*([A-Za-z_]\w*)\s*=\s*(.*?)\s*$/.exec(line);
++    if (match && !(match[1] in process.env)) process.env[match[1]] = match[2].replace(/^(["'])(.*)\1$/, '$2');
++  }
++}
++
++const PORT = Number(process.env.MAQUININHA_PORT) || 3100;
++const ROUTES = ['login', 'logout', 'terminal', 'transactions'];
++const FILES = {
++  '/': ['index.html', 'text/html'],
++  '/maquininha.css': ['maquininha.css', 'text/css'],
++  '/maquininha.js': ['maquininha.js', 'text/javascript']
++};
++
++http.createServer((req, res) => {
++  const { pathname } = new URL(req.url, 'http://local');
++  const name = pathname.replace('/api/', '');
++  if (pathname.startsWith('/api/') && ROUTES.includes(name)) {
++    return require(`./api/${name}`)(req, res);
++  }
++  const file = FILES[pathname];
++  if (!file) {
++    res.statusCode = 404;
++    return res.end('Nao encontrado');
++  }
++  res.setHeader('Content-Type', `${file[1]}; charset=utf-8`);
++  return res.end(fs.readFileSync(path.join(__dirname, 'public', file[0])));
++}).listen(PORT, '127.0.0.1', () => console.log(`Maquininha: http://127.0.0.1:${PORT}`));
+diff --git a/maquininha/sql/001_maquininha.sql b/maquininha/sql/001_maquininha.sql
+new file mode 100644
+index 0000000..33de101
+--- /dev/null
++++ b/maquininha/sql/001_maquininha.sql
+@@ -0,0 +1,61 @@
++-- =============================================================
++-- Maquininha (aplicacao independente) - Etapa 08A
++-- Requisito: sql/001 a 004 do projeto principal.
++-- Como executar: Supabase > SQL Editor > cole tudo > Run.
++-- Nao altera tabelas existentes. Pode rodar mais de uma vez.
++-- =============================================================
++begin;
++
++create table if not exists public.card_terminals (
++  id             uuid primary key default gen_random_uuid(),
++  supermarket_id uuid        not null references public.supermarkets (id) on delete restrict,
++  code           text        not null,
++  token_hash     text        not null unique,
++  linked_by      uuid        references public.users (id) on delete set null,
++  created_at     timestamptz not null default now(),
++  revoked_at     timestamptz,
++  unique (supermarket_id, id)
++);
++
++create table if not exists public.card_transactions (
++  id                 uuid primary key default gen_random_uuid(),
++  nsu                bigint generated always as identity unique,
++  supermarket_id     uuid        not null references public.supermarkets (id) on delete restrict,
++  terminal_id        uuid        not null,
++  terminal_code      text        not null,
++  merchant_name      text        not null,
++  user_id            uuid        references public.users (id) on delete set null,
++  operator_name      text        not null,
++  amount_cents       bigint      not null check (amount_cents between 1 and 99999999),
++  mode               text        not null check (mode in ('credit', 'debit')),
++  entry              text        not null check (entry in ('contactless', 'insert')),
++  pin_used           boolean     not null default false,
++  status             text        not null check (status in ('approved', 'declined', 'cancelled')),
++  reason             text,
++  auth_code          text,
++  request_id         uuid        not null,
++  -- Reservado para o PDV (integracao futura; hoje sempre 'standalone').
++  source             text        not null default 'standalone' check (source in ('standalone', 'pos')),
++  external_reference text,
++  created_at         timestamptz not null default now(),
++
++  unique (supermarket_id, request_id),
++  -- O terminal precisa ser da mesma partida da operacao.
++  foreign key (supermarket_id, terminal_id)
++    references public.card_terminals (supermarket_id, id) on delete restrict
++);
++
++create index if not exists card_transactions_history_idx
++  on public.card_transactions (supermarket_id, nsu desc);
++
++-- Acesso somente pelo backend. Operacoes: apenas leitura e inclusao.
++alter table public.card_terminals enable row level security;
++alter table public.card_transactions enable row level security;
++revoke all on table public.card_terminals, public.card_transactions
++  from public, anon, authenticated, service_role;
++grant select, insert, update on table public.card_terminals to service_role;
++grant select, insert on table public.card_transactions to service_role;
++
++commit;
++
++notify pgrst, 'reload schema';
+diff --git a/maquininha/test/api.test.js b/maquininha/test/api.test.js
+new file mode 100644
+index 0000000..aede544
+--- /dev/null
++++ b/maquininha/test/api.test.js
+@@ -0,0 +1,78 @@
++'use strict';
++// Testes das APIs com banco e sessao simulados: npm test
++const test = require('node:test');
++const assert = require('node:assert');
++const { randomUUID } = require('node:crypto');
++const mock = require('./mock');
++
++const terminalApi = require('../api/terminal');
++const transactionsApi = require('../api/transactions');
++
++function call(handler, { user, cookie = '', body, url = '/api/x' }) {
++  return new Promise((done) => {
++    const headers = {};
++    const res = {
++      setHeader: (k, v) => { headers[k] = v; },
++      end(text) { done({ status: this.statusCode, body: JSON.parse(text), headers }); }
++    };
++    handler({ method: body ? 'POST' : 'GET', url, body, headers: { cookie: `${user ? `u=${user};` : ''}${cookie}` } }, res);
++  });
++}
++
++async function link(user, supermarketId) {
++  const res = await call(terminalApi, { user, body: { action: 'link', supermarketId } });
++  return { ...res, cookie: String(res.headers['Set-Cookie'] || '').split(';')[0] };
++}
++
++const sale = (extra) => ({ requestId: randomUUID(), amountCents: 1000, mode: 'credit', entry: 'contactless', pin: 'none', ...extra });
++
++test('sem sessao: 401', async () => {
++  assert.equal((await call(terminalApi, {})).status, 401);
++  assert.equal((await call(transactionsApi, { body: sale() })).status, 401);
++});
++
++test('jogador nao vincula; admin nao vincula partida alheia', async () => {
++  assert.equal((await link('jogador', mock.A)).status, 403);
++  assert.equal((await link('chefe', mock.B)).status, 403);
++});
++
++test('operacoes: aprovacao, recusa, senha, cancelamento e reenvio', async () => {
++  const { cookie } = await link('chefe', mock.A);
++  const send = (extra) => call(transactionsApi, { user: 'jogador', cookie, body: sale(extra) });
++  const status = async (extra) => (await send(extra)).body.transaction.status;
++
++  assert.equal(await status(), 'approved');
++  assert.equal(await status({ amountCents: 1051 }), 'declined');
++  assert.equal(await status({ entry: 'insert', pin: 'wrong' }), 'declined');
++  assert.equal(await status({ cancel: true }), 'cancelled');
++  assert.equal((await send({ entry: 'insert' })).status, 400);
++  assert.equal((await send({ amountCents: 20001 })).status, 400);
++  assert.equal((await send({ amountCents: 0 })).status, 400);
++
++  const requestId = randomUUID();
++  const before = mock.data.card_transactions.length;
++  await send({ requestId });
++  await send({ requestId });
++  assert.equal(mock.data.card_transactions.length, before + 1);
++  assert.equal((await send({ requestId, amountCents: 2000 })).status, 409);
++});
++
++test('isolamento: partida vem do aparelho, nunca do corpo', async () => {
++  const a = await link('chefe', mock.A);
++  const b = await link('global', mock.B);
++  await call(transactionsApi, { user: 'global', cookie: b.cookie, body: sale({ supermarketId: mock.A }) });
++  assert.equal(mock.data.card_transactions.at(-1).supermarket_id, mock.B);
++
++  const list = await call(transactionsApi, { user: 'jogador', cookie: a.cookie });
++  assert.ok(list.body.transactions.every((t) => t.merchant_name === 'Loja A'));
++  assert.equal((await call(transactionsApi, { user: 'jogador', cookie: b.cookie })).status, 403);
++  const state = await call(terminalApi, { user: 'jogador', cookie: b.cookie });
++  assert.deepEqual(state.body.terminal, { denied: true });
++});
++
++test('desvincular invalida o aparelho', async () => {
++  const { cookie } = await link('chefe', mock.A);
++  assert.equal((await call(terminalApi, { user: 'jogador', cookie, body: { action: 'unlink' } })).status, 403);
++  assert.equal((await call(terminalApi, { user: 'chefe', cookie, body: { action: 'unlink' } })).status, 200);
++  assert.equal((await call(transactionsApi, { user: 'chefe', cookie })).status, 403);
++});
+diff --git a/maquininha/test/mock.js b/maquininha/test/mock.js
+new file mode 100644
+index 0000000..dedcd63
+--- /dev/null
++++ b/maquininha/test/mock.js
+@@ -0,0 +1,65 @@
++'use strict';
++// Substitui lib/db (memoria) e a leitura da sessao (cookie "u"). So para teste.
++const { randomUUID } = require('crypto');
++
++const A = '11111111-1111-1111-1111-111111111111';
++const B = '22222222-2222-2222-2222-222222222222';
++const store = (id, name) => ({ id, name, status: 'active' });
++const data = {
++  supermarkets: [store(A, 'Loja A'), store(B, 'Loja B')],
++  supermarket_members: [{ supermarket_id: A, user_id: 'chefe', role: 'admin' },
++    { supermarket_id: A, user_id: 'jogador', role: 'player' }],
++  card_terminals: [],
++  card_transactions: []
++};
++
++function from(table) {
++  const filters = [];
++  let inserted = null;
++  let patch = null;
++  let range = null;
++  const rows = () => data[table].filter((r) => filters.every((f) => f(r)));
++  const run = () => {
++    if (inserted) return { data: inserted, error: null };
++    if (patch) rows().forEach((r) => Object.assign(r, patch));
++    let list = rows();
++    // vinculo com a partida embutida, usado por listSupermarkets
++    if (table === 'supermarket_members') {
++      list = list.map((r) => ({ ...r, supermarket: data.supermarkets.find((s) => s.id === r.supermarket_id) }));
++    }
++    const count = list.length;
++    if (table === 'card_transactions') list = [...list].reverse();
++    if (range) list = list.slice(range[0], range[1] + 1);
++    return { data: list, count, error: null };
++  };
++  const q = {
++    select: () => q,
++    order: () => q,
++    eq: (key, value) => { filters.push((r) => r[key] === value); return q; },
++    range: (a, b) => { range = [a, b]; return q; },
++    insert: (row) => {
++      inserted = { id: randomUUID(), nsu: data[table].length + 1, created_at: new Date().toISOString(), ...row };
++      data[table].push(inserted);
++      return q;
++    },
++    update: (value) => { patch = value; return q; },
++    single: async () => run(),
++    maybeSingle: async () => ({ data: inserted || rows()[0] || null, error: null }),
++    then: (ok, no) => Promise.resolve(run()).then(ok, no)
++  };
++  return q;
++}
++
++function stub(id, exports) {
++  const file = require.resolve(id);
++  require.cache[file] = { id: file, filename: file, loaded: true, exports };
++}
++
++stub('../../lib/db', { db: () => ({ from }) });
++const auth = require('../../lib/auth');
++auth.getSessionUser = async (req) => {
++  const id = auth.parseCookies(req).u;
++  return id ? { id, username: id, role: id === 'global' ? 'global_admin' : 'user' } : null;
++};
++
++module.exports = { A, B, data };
+diff --git a/maquininha/vercel.json b/maquininha/vercel.json
+new file mode 100644
+index 0000000..50e6e73
+--- /dev/null
++++ b/maquininha/vercel.json
+@@ -0,0 +1,6 @@
++{
++  "$schema": "https://openapi.vercel.sh/vercel.json",
++  "framework": null,
++  "installCommand": "npm ci --prefix .. --omit=dev",
++  "outputDirectory": "public"
++}

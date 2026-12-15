@@ -1,0 +1,12 @@
+{
+  "name": "tostao-maquininha",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Maquininha de cartao simulada, aplicacao independente",
+  "scripts": {
+    "dev": "node server.js",
+    "check": "node --check server.js && node --check lib/terminal.js && node --check api/terminal.js && node --check api/transactions.js && node --check api/login.js && node --check api/logout.js && node --check public/maquininha.js",
+    "test": "node --test test/api.test.js"
+  },
+  "engines": { "node": ">=20" }
+}
