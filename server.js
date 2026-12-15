@@ -1,13 +1,13 @@
 'use strict';
 
 // Servidor local da maquininha (porta propria). Na Vercel nao e usado.
-// Uso, dentro de maquininha/:  npm run dev  ->  http://127.0.0.1:3100
+// Uso:  npm run dev  ->  http://127.0.0.1:3100
 
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
-for (const name of ['../.env.local', '../.env']) {
+for (const name of ['.env.local', '.env']) {
   const file = path.join(__dirname, name);
   if (!fs.existsSync(file)) continue;
   for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
@@ -17,7 +17,7 @@ for (const name of ['../.env.local', '../.env']) {
 }
 
 const PORT = Number(process.env.MAQUININHA_PORT) || 3100;
-const ROUTES = ['login', 'logout', 'terminal', 'transactions'];
+const ROUTES = ['terminal', 'transactions'];
 const FILES = {
   '/': ['index.html', 'text/html'],
   '/maquininha.css': ['maquininha.css', 'text/css'],

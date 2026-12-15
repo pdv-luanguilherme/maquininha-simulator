@@ -1,11 +1,17 @@
 'use strict';
-// Substitui lib/db (memoria) e a leitura da sessao (cookie "u"). So para teste.
+// Substitui lib/db por um banco em memoria. So para teste.
 const { randomUUID } = require('crypto');
+const bcrypt = require('bcryptjs');
+
+const PASSWORD = 'senha-de-teste';
+const hash = bcrypt.hashSync(PASSWORD, 4);
+const user = (id, role = 'user') => ({ id, username: id, role, status: 'active', password_hash: hash });
 
 const A = '11111111-1111-1111-1111-111111111111';
 const B = '22222222-2222-2222-2222-222222222222';
 const store = (id, name) => ({ id, name, status: 'active' });
 const data = {
+  users: [user('chefe'), user('jogador'), user('global', 'global_admin')],
   supermarkets: [store(A, 'Loja A'), store(B, 'Loja B')],
   supermarket_members: [{ supermarket_id: A, user_id: 'chefe', role: 'admin' },
     { supermarket_id: A, user_id: 'jogador', role: 'player' }],
@@ -55,11 +61,6 @@ function stub(id, exports) {
   require.cache[file] = { id: file, filename: file, loaded: true, exports };
 }
 
-stub('../../lib/db', { db: () => ({ from }) });
-const auth = require('../../lib/auth');
-auth.getSessionUser = async (req) => {
-  const id = auth.parseCookies(req).u;
-  return id ? { id, username: id, role: id === 'global' ? 'global_admin' : 'user' } : null;
-};
+stub('../lib/db', { db: () => ({ from }) });
 
-module.exports = { A, B, data };
+module.exports = { A, B, PASSWORD, data };

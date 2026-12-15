@@ -8,14 +8,13 @@
 // Valor terminado em ,51 e recusado (regra de teste). O resto e aprovado.
 
 const crypto = require('crypto');
-const { db } = require('../../lib/db');
-const { json, readJson } = require('../../lib/http');
-const { getSessionUser } = require('../../lib/auth');
-const { isUuid } = require('../../lib/supermarkets');
-const { resolveTerminal } = require('../lib/terminal');
+const { db } = require('../lib/db');
+const { json, readJson } = require('../lib/http');
+const { resolveTerminal, isUuid } = require('../lib/terminal');
 
 const PAGE_SIZE = 8;
 const MAX_CENTS = 99999999;
+const NO_OPERATOR = 'sem identificacao'; // a maquininha opera sem login
 const PIN_ABOVE_CENTS = 20000; // aproximacao acima de R$ 200,00 pede senha
 const FIELDS = 'id, nsu, amount_cents, mode, entry, pin_used, status, reason, auth_code, ' +
   'operator_name, terminal_code, merchant_name, created_at';
@@ -36,7 +35,7 @@ async function byRequest(storeId, requestId) {
   return data;
 }
 
-async function process_(res, user, current, body) {
+async function process_(res, current, body) {
   const { requestId, amountCents, mode, entry, pin, cancel } = body;
   if (!isUuid(requestId) || !Number.isInteger(amountCents) || amountCents < 1 || amountCents > MAX_CENTS
       || !['credit', 'debit'].includes(mode) || !['contactless', 'insert'].includes(entry)) {
@@ -62,8 +61,7 @@ async function process_(res, user, current, body) {
     terminal_id: current.terminal.id,
     terminal_code: current.terminal.code,
     merchant_name: current.supermarket.name,
-    user_id: user.id,
-    operator_name: user.username,
+    operator_name: NO_OPERATOR,
     amount_cents: amountCents,
     mode,
     entry,
@@ -91,12 +89,8 @@ module.exports = async function handler(req, res) {
   }
 
   try {
-    const user = await getSessionUser(req);
-    if (!user) return json(res, 401, { error: 'Não autenticado.' });
-    const current = await resolveTerminal(req, user);
-    if (!current.terminal || !current.role) {
-      return json(res, 403, { error: 'Aparelho sem vínculo ou usuário sem acesso à partida.' });
-    }
+    const current = await resolveTerminal(req);
+    if (!current.terminal) return json(res, 403, { error: 'Aparelho sem vínculo com uma partida.' });
 
     if (req.method === 'POST') {
       let body;
@@ -105,7 +99,7 @@ module.exports = async function handler(req, res) {
       } catch (err) {
         return json(res, 400, { error: 'Dados inválidos.' });
       }
-      return await process_(res, user, current, body);
+      return await process_(res, current, body);
     }
 
     const params = new URL(req.url, 'http://local').searchParams;

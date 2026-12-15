@@ -47,7 +47,6 @@ async function api(url, body) {
 }
 
 function fail(err, retry) {
-  if (err.status === 401) return login();
   return show([el('h1', 'Não foi possível'), el('p', err.message, 'error'),
     button('Tentar de novo', retry || boot, 'primary'), button('Menu', boot, 'link')], { cancel: boot });
 }
@@ -57,78 +56,67 @@ function header(merchant, operator) {
   document.getElementById('operator').textContent = operator;
 }
 
-async function logout() {
-  await api('/api/logout', {}).catch(() => {});
-  login();
-}
-
-function login(message) {
-  sale = null;
-  header('Desconectado', '');
-  const user = el('input');
-  user.autocomplete = 'username';
-  const pass = el('input');
-  pass.type = 'password';
-  pass.autocomplete = 'current-password';
-  const enter = async () => {
-    try {
-      await api('/api/login', { username: user.value, password: pass.value });
-      await boot();
-    } catch (err) {
-      login(err.message);
-    }
-  };
-  const userLabel = el('label', 'Usuário');
-  userLabel.append(user);
-  const passLabel = el('label', 'Senha da sua conta');
-  passLabel.append(pass);
-  show([el('h1', 'Identificação do operador'), userLabel, passLabel,
-    message && el('p', message, 'error'), button('Entrar', enter, 'primary')], { enter });
-  user.focus();
-}
-
 async function boot() {
   sale = null;
   try {
     const data = await api('/api/terminal');
     terminal = data.terminal;
-    if (!terminal) return link(data);
-    if (terminal.denied) {
-      header('Aparelho vinculado', data.user.username);
-      return show([el('h1', 'Acesso negado'), el('p', 'Este aparelho pertence a uma partida da qual você não participa.'),
-        button('Sair', logout, 'primary')], { cancel: logout });
-    }
-    header(terminal.supermarket, `${data.user.username} · ${terminal.code}`);
+    if (!terminal) return authorize('Vincular maquininha', chooseStore);
+    header(terminal.supermarket, terminal.code);
     return menu();
   } catch (err) {
     return fail(err);
   }
 }
 
-function link(data) {
-  header('Sem vínculo', data.user.username);
-  if (!data.linkable.length) {
-    return show([el('h1', 'Aparelho sem vínculo'), el('p', 'Peça a um administrador da partida para entrar aqui e vincular a maquininha.'),
-      button('Sair', logout, 'primary')], { cancel: logout });
-  }
+// Pede um administrador apenas para vincular ou desvincular. Nada fica salvo.
+function authorize(title, next, back, message) {
+  sale = null;
+  if (!back) header('Sem vínculo', '');
+  const user = el('input');
+  user.autocomplete = 'off';
+  const pass = el('input');
+  pass.type = 'password';
+  pass.autocomplete = 'off';
+  const enter = async () => {
+    const credentials = { username: user.value, password: pass.value };
+    try {
+      await next(credentials);
+    } catch (err) {
+      authorize(title, next, back, err.message);
+    }
+  };
+  const userLabel = el('label', 'Usuário administrador');
+  userLabel.append(user);
+  const passLabel = el('label', 'Senha do administrador');
+  passLabel.append(pass);
+  show([el('h1', title), el('p', 'Autorização de um administrador da partida.'), userLabel, passLabel,
+    message && el('p', message, 'error'), button('Continuar', enter, 'primary'),
+    back && button('Voltar', back, 'link')], back ? { enter, cancel: back } : { enter });
+  user.focus();
+}
+
+async function chooseStore(credentials) {
+  const { stores } = await api('/api/terminal', { action: 'authorize', ...credentials });
+  if (!stores.length) throw new Error('Esse usuário não administra nenhuma partida.');
   const select = el('select');
-  select.append(...data.linkable.map((s) => new Option(s.name, s.id)));
-  const confirm = () => api('/api/terminal', { action: 'link', supermarketId: select.value }).then(boot, fail);
-  return show([el('h1', 'Vincular maquininha'), el('p', 'Todas as operações serão registradas nesta partida.'),
-    select, button('Vincular', confirm, 'primary'), button('Sair', logout, 'link')], { enter: confirm, cancel: logout });
+  select.append(...stores.map((s) => new Option(s.name, s.id)));
+  const confirm = () => api('/api/terminal', { action: 'link', ...credentials, supermarketId: select.value }).then(boot, fail);
+  show([el('h1', 'Escolha a partida'), el('p', 'Todas as operações serão registradas nela.'),
+    select, button('Vincular', confirm, 'primary'), button('Voltar', boot, 'link')], { enter: confirm, cancel: boot });
 }
 
 function menu() {
   sale = null;
-  const unlink = () => show([el('h1', 'Desvincular este aparelho?'), el('p', 'O histórico da partida é mantido.'),
-    button('Desvincular', () => api('/api/terminal', { action: 'unlink' }).then(boot, fail), 'primary'),
-    button('Voltar', menu)], { cancel: menu });
+  const unlink = () => authorize('Desvincular aparelho', async (credentials) => {
+    await api('/api/terminal', { action: 'unlink', ...credentials });
+    await boot();
+  }, menu);
   show([
     !terminal.active && el('p', 'Partida não está ativa: somente consulta.', 'error'),
     terminal.active && button('Nova venda', () => amount(0), 'primary'),
     button('Histórico e comprovantes', () => history(1)),
-    terminal.canUnlink && button('Desvincular aparelho', unlink, 'link'),
-    button('Sair', logout, 'link')
+    button('Desvincular aparelho', unlink, 'link')
   ], terminal.active ? { enter: () => amount(0) } : {});
 }
 
@@ -209,7 +197,7 @@ function receipt(t, back) {
     ...[t.merchant_name, `Terminal ${t.terminal_code}`, `NSU ${t.nsu}`,
       new Date(t.created_at).toLocaleString('pt-BR'), `${MODE[t.mode]} · ${ENTRY[t.entry]}`,
       `Valor: ${money(t.amount_cents)}`, `Situação: ${STATUS[t.status]}`,
-      t.reason || `Autorização: ${t.auth_code}`, t.pin_used && 'Com senha de teste', `Operador: ${t.operator_name}`]
+      t.reason || `Autorização: ${t.auth_code}`, t.pin_used && 'Com senha de teste', t.operator_name !== 'sem identificacao' && `Operador: ${t.operator_name}`]
       .filter(Boolean).map((line) => el('div', line)));
   show([paper, button('Imprimir', () => window.print(), 'primary'), button('Voltar', back)], { cancel: back });
 }

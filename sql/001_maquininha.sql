@@ -1,6 +1,7 @@
 -- =============================================================
 -- Maquininha (aplicacao independente) - Etapa 08A
--- Requisito: sql/001 a 004 do projeto principal.
+-- Banco: o MESMO do Supermercado Simulator. Requisito: os arquivos
+-- sql/001 a 004 daquele projeto ja executados (users, supermarkets).
 -- Como executar: Supabase > SQL Editor > cole tudo > Run.
 -- Nao altera tabelas existentes. Pode rodar mais de uma vez.
 -- =============================================================
