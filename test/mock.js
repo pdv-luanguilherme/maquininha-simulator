@@ -16,7 +16,8 @@ const data = {
   supermarket_members: [{ supermarket_id: A, user_id: 'chefe', role: 'admin' },
     { supermarket_id: A, user_id: 'jogador', role: 'player' }],
   card_terminals: [],
-  card_transactions: []
+  card_transactions: [],
+  card_auth_attempts: []
 };
 
 function from(table) {
@@ -24,9 +25,14 @@ function from(table) {
   let inserted = null;
   let patch = null;
   let range = null;
+  let removing = false;
   const rows = () => data[table].filter((r) => filters.every((f) => f(r)));
   const run = () => {
     if (inserted) return { data: inserted, error: null };
+    if (removing) {
+      data[table] = data[table].filter((r) => !filters.every((f) => f(r)));
+      return { data: null, error: null };
+    }
     if (patch) rows().forEach((r) => Object.assign(r, patch));
     let list = rows();
     // vinculo com a partida embutida, usado por listSupermarkets
@@ -42,6 +48,11 @@ function from(table) {
     select: () => q,
     order: () => q,
     eq: (key, value) => { filters.push((r) => r[key] === value); return q; },
+    in: (key, values) => { filters.push((r) => values.includes(r[key])); return q; },
+    is: (key, value) => { filters.push((r) => (r[key] ?? null) === value); return q; },
+    gte: (key, value) => { filters.push((r) => r[key] >= value); return q; },
+    lt: (key, value) => { filters.push((r) => r[key] < value); return q; },
+    delete: () => { removing = true; return q; },
     range: (a, b) => { range = [a, b]; return q; },
     insert: (row) => {
       inserted = { id: randomUUID(), nsu: data[table].length + 1, created_at: new Date().toISOString(), ...row };

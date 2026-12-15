@@ -9,7 +9,7 @@
 
 const crypto = require('crypto');
 const { db } = require('../lib/db');
-const { json, readJson } = require('../lib/http');
+const { json, readJson, failure } = require('../lib/http');
 const { resolveTerminal, isUuid } = require('../lib/terminal');
 
 const PAGE_SIZE = 8;
@@ -111,7 +111,6 @@ module.exports = async function handler(req, res) {
     if (error && error.code !== 'PGRST103') throw new Error(`historico: ${error.message}`);
     return json(res, 200, { transactions: data || [], total: count || 0, page, pageSize: PAGE_SIZE });
   } catch (err) {
-    console.error('[maquininha/transactions]', err.message);
-    return json(res, 500, { error: 'Falha interna. Consulte o histórico antes de repetir.' });
+    return failure(res, '[maquininha/transactions]', err, 'Falha interna. Consulte o histórico antes de repetir.');
   }
 };

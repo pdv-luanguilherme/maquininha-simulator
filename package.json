@@ -5,11 +5,11 @@
   "description": "Maquininha de cartao simulada, aplicacao independente",
   "scripts": {
     "dev": "node server.js",
-    "check": "node --check server.js && node --check lib/db.js && node --check lib/http.js && node --check lib/access.js && node --check lib/terminal.js && node --check api/terminal.js && node --check api/transactions.js && node --check public/maquininha.js",
+    "check": "node --check server.js && node --check lib/db.js && node --check lib/http.js && node --check test/mock.js && node --check lib/access.js && node --check lib/terminal.js && node --check api/terminal.js && node --check api/transactions.js && node --check public/maquininha.js",
     "test": "node --test test/api.test.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",

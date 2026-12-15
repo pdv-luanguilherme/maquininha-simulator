@@ -1,0 +1,573 @@
+diff --git a/README.md b/README.md
+index 37e48bb..34a46fd 100644
+--- a/README.md
++++ b/README.md
+@@ -6,10 +6,17 @@ Nenhum dinheiro e nenhum dado de cartão.
+ 
+ ## Banco
+ Com o banco do supermercado já preparado (`sql/001` a `004` daquele projeto),
+-execute `sql/001_maquininha.sql` no SQL Editor. Pode repetir sem perder dados.
++execute no SQL Editor, nesta ordem, `sql/001_maquininha.sql` e
++`sql/002_auth_attempts.sql`. Podem ser repetidos sem perder dados.
++
++Tabelas lidas do supermercado: `users` (id, username, password_hash, role,
++status), `supermarkets` (id, name, status) e `supermarket_members`
++(supermarket_id, user_id, role). Tabelas próprias: `card_terminals`,
++`card_transactions` e `card_auth_attempts`. Se aparecer erro de permissão
++em `supermarkets` ou `supermarket_members`, execute o `sql/003_grants.sql` do supermercado.
+ 
+ ## Local
+-Node 20 ou mais novo.
++Node 22 ou mais novo (exigência do cliente do Supabase).
+ 
+     cp .env.example .env.local   # preencha as duas variáveis do Supabase
+     npm ci
+@@ -23,6 +30,9 @@ Variáveis: `SUPABASE_URL` e `SUPABASE_SECRET_KEY`.
+ 
+ ## Uso e regras
+ - Um administrador da partida (ou global) informa a senha para vincular ou desvincular.
++- "Gerenciar aparelhos" revoga à distância um aparelho perdido.
++- Após 5 senhas de administrador erradas para um usuário (ou 20 do mesmo
++  endereço de rede), a autorização espera 15 minutos.
+ - Depois de vinculado, o aparelho opera sem login. Quem tiver acesso a ele
+   faz operações e vê o histórico daquela partida.
+ - Senha de teste do cartão: 1234 (conferida no aparelho, nunca enviada).
+diff --git a/api/terminal.js b/api/terminal.js
+index 94040e6..3670c9b 100644
+--- a/api/terminal.js
++++ b/api/terminal.js
+@@ -3,13 +3,15 @@
+ // GET  /api/terminal                                      estado do aparelho
+ // POST /api/terminal { action: 'authorize', username, password }
+ // POST /api/terminal { action: 'link', username, password, supermarketId }
+-// POST /api/terminal { action: 'unlink', username, password }
++// POST /api/terminal { action: 'unlink', username, password }          este aparelho
++// POST /api/terminal { action: 'list', username, password }            aparelhos ativos
++// POST /api/terminal { action: 'revoke', username, password, terminalId }
+ //
+ // Operar nao exige login. Vincular e desvincular exigem administrador.
+ 
+ const crypto = require('crypto');
+ const { db } = require('../lib/db');
+-const { json, readJson } = require('../lib/http');
++const { json, readJson, failure } = require('../lib/http');
+ const { authorizeAdmin } = require('../lib/access');
+ const { resolveTerminal, terminalCookie, hashToken, isUuid } = require('../lib/terminal');
+ 
+@@ -24,6 +26,23 @@ function state(res, current) {
+   });
+ }
+ 
++async function revoke(terminalId) {
++  const { error } = await db().from('card_terminals')
++    .update({ revoked_at: new Date().toISOString() }).eq('id', terminalId);
++  if (error) throw new Error(`desvincular: ${error.message}`);
++}
++
++async function activeTerminals(stores) {
++  if (!stores.length) return [];
++  const { data, error } = await db().from('card_terminals')
++    .select('id, code, supermarket_id, created_at')
++    .in('supermarket_id', stores.map((s) => s.id))
++    .is('revoked_at', null)
++    .order('created_at', { ascending: false });
++  if (error) throw new Error(`listar aparelhos: ${error.message}`);
++  return data || [];
++}
++
+ module.exports = async function handler(req, res) {
+   if (req.method !== 'GET' && req.method !== 'POST') {
+     res.setHeader('Allow', 'GET, POST');
+@@ -40,28 +59,51 @@ module.exports = async function handler(req, res) {
+     } catch (err) {
+       return json(res, 400, { error: 'Dados inválidos.' });
+     }
+-    if (!['authorize', 'link', 'unlink'].includes(body.action)) {
++    if (!['authorize', 'link', 'unlink', 'list', 'revoke'].includes(body.action)) {
+       return json(res, 400, { error: 'Pedido inválido.' });
+     }
+ 
+-    const admin = await authorizeAdmin(body);
++    const admin = await authorizeAdmin(req, body);
+     if (admin.error) return json(res, admin.status, { error: admin.error });
+ 
+-    if (body.action === 'authorize') return json(res, 200, { stores: admin.stores });
++    // Vincular: so partida ativa ou pausada. Desvincular: qualquer situacao.
++    const linkable = admin.stores.filter((s) => s.status === 'active' || s.status === 'paused')
++      .map((s) => ({ id: s.id, name: s.name }));
++    if (body.action === 'authorize') return json(res, 200, { stores: linkable });
++
++    if (body.action === 'list') {
++      const names = new Map(admin.stores.map((s) => [s.id, s.name]));
++      const terminals = (await activeTerminals(admin.stores)).map((t) => ({
++        id: t.id,
++        code: t.code,
++        supermarket: names.get(t.supermarket_id),
++        createdAt: t.created_at,
++        current: Boolean(current.terminal && current.terminal.id === t.id)
++      }));
++      return json(res, 200, { terminals });
++    }
++
++    if (body.action === 'revoke') {
++      const target = (await activeTerminals(admin.stores)).find((t) => t.id === body.terminalId);
++      if (!target) return json(res, 404, { error: 'Aparelho não encontrado nas suas partidas.' });
++      await revoke(target.id);
++      if (current.terminal && current.terminal.id === target.id) {
++        res.setHeader('Set-Cookie', terminalCookie(req, ''));
++      }
++      return json(res, 200, { ok: true });
++    }
+ 
+     if (body.action === 'unlink') {
+       if (!current.terminal || !admin.stores.some((s) => s.id === current.supermarket.id)) {
+         return json(res, 403, { error: 'Somente um administrador desta partida pode desvincular.' });
+       }
+-      const { error } = await db().from('card_terminals')
+-        .update({ revoked_at: new Date().toISOString() }).eq('id', current.terminal.id);
+-      if (error) throw new Error(`desvincular: ${error.message}`);
++      await revoke(current.terminal.id);
+       res.setHeader('Set-Cookie', terminalCookie(req, ''));
+       return json(res, 200, { ok: true });
+     }
+ 
+     if (current.terminal) return json(res, 409, { error: 'Este aparelho já está vinculado.' });
+-    const target = isUuid(body.supermarketId) && admin.stores.find((s) => s.id === body.supermarketId);
++    const target = isUuid(body.supermarketId) && linkable.find((s) => s.id === body.supermarketId);
+     if (!target) return json(res, 403, { error: 'Você não pode vincular o aparelho a essa partida.' });
+ 
+     const token = crypto.randomBytes(32).toString('base64url');
+@@ -75,7 +117,6 @@ module.exports = async function handler(req, res) {
+     res.setHeader('Set-Cookie', terminalCookie(req, token));
+     return json(res, 200, { ok: true });
+   } catch (err) {
+-    console.error('[maquininha/terminal]', err.message);
+-    return json(res, 500, { error: 'Falha interna. Confira se o SQL da maquininha foi executado.' });
++    return failure(res, '[maquininha/terminal]', err, 'Falha interna. Confira se os arquivos de sql/ foram executados.');
+   }
+ };
+diff --git a/api/transactions.js b/api/transactions.js
+index 714fe3b..d8be740 100644
+--- a/api/transactions.js
++++ b/api/transactions.js
+@@ -9,7 +9,7 @@
+ 
+ const crypto = require('crypto');
+ const { db } = require('../lib/db');
+-const { json, readJson } = require('../lib/http');
++const { json, readJson, failure } = require('../lib/http');
+ const { resolveTerminal, isUuid } = require('../lib/terminal');
+ 
+ const PAGE_SIZE = 8;
+@@ -111,7 +111,6 @@ module.exports = async function handler(req, res) {
+     if (error && error.code !== 'PGRST103') throw new Error(`historico: ${error.message}`);
+     return json(res, 200, { transactions: data || [], total: count || 0, page, pageSize: PAGE_SIZE });
+   } catch (err) {
+-    console.error('[maquininha/transactions]', err.message);
+-    return json(res, 500, { error: 'Falha interna. Consulte o histórico antes de repetir.' });
++    return failure(res, '[maquininha/transactions]', err, 'Falha interna. Consulte o histórico antes de repetir.');
+   }
+ };
+diff --git a/lib/access.js b/lib/access.js
+index 0a97ab2..82f45ab 100644
+--- a/lib/access.js
++++ b/lib/access.js
+@@ -4,24 +4,63 @@
+ // o aparelho. Consulta os mesmos usuarios do Supermercado Simulator e nao
+ // cria sessao nem cookie de login.
+ 
++const crypto = require('crypto');
+ const bcrypt = require('bcryptjs');
+ const { db } = require('./db');
+ 
+ // Hash de referencia: gasta o mesmo tempo quando o usuario nao existe.
+ const DUMMY_HASH = '$2a$12$nGiSy/IFfKKWdWb9iRYqPe2I6BItlr/t2pSmNAnPnDpfNrnWvLYTG';
+ 
+-// Devolve { userId, stores } (partidas que a pessoa administra) ou { status, error }.
+-async function authorizeAdmin(body) {
++const WINDOW_MS = 15 * 60 * 1000;
++const MAX_PER_USER = 5;
++const MAX_PER_IP = 20;
++
++function must(result, context) {
++  if (result.error) throw new Error(`${context}: ${result.error.message}`);
++  return result;
++}
++
++// Registra a tentativa ANTES de conferir a senha, para que pedidos
++// simultaneos se enxerguem. Acerto apaga o registro; erro permanece.
++async function reserveAttempt(req, username) {
++  const address = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
++    || (req.socket && req.socket.remoteAddress) || 'desconhecido';
++  const ipHash = crypto.createHash('sha256').update(address).digest('hex');
++  const since = new Date(Date.now() - WINDOW_MS).toISOString();
++  const table = () => db().from('card_auth_attempts');
++
++  must(await table().delete().eq('username', username).lt('created_at', since), 'limpar tentativas');
++  const { data } = must(await table()
++    .insert({ username, ip_hash: ipHash, created_at: new Date().toISOString() })
++    .select('id').single(), 'registrar tentativa');
++  const count = async (column, value) => must(await table()
++    .select('id', { count: 'exact', head: true }).eq(column, value).gte('created_at', since), 'contar tentativas').count;
++
++  const release = async () => must(await table().delete().eq('id', data.id), 'liberar tentativa');
++  const blocked = await count('username', username) > MAX_PER_USER || await count('ip_hash', ipHash) > MAX_PER_IP;
++  return { blocked, release };
++}
++
++// Devolve { userId, stores } (partidas que a pessoa administra, em qualquer
++// situacao) ou { status, error }.
++async function authorizeAdmin(req, body) {
+   const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+   const password = typeof body.password === 'string' ? body.password : '';
+   const invalid = { status: 401, error: 'Usuário ou senha inválidos.' };
+   if (!username || !password || username.length > 32 || password.length > 200) return invalid;
+ 
++  const attempt = await reserveAttempt(req, username);
++  if (attempt.blocked) {
++    await attempt.release(); // pedidos bloqueados nao prolongam a espera
++    return { status: 429, error: 'Muitas tentativas. Aguarde 15 minutos.' };
++  }
++
+   const { data: user, error } = await db().from('users')
+     .select('id, password_hash, role, status').eq('username', username).maybeSingle();
+   if (error) throw new Error(`consultar usuario: ${error.message}`);
+   const ok = await bcrypt.compare(password, user ? user.password_hash : DUMMY_HASH);
+   if (!user || !ok) return invalid;
++  await attempt.release();
+   if (user.status !== 'active') return { status: 403, error: 'Conta bloqueada.' };
+ 
+   let stores;
+@@ -35,8 +74,6 @@ async function authorizeAdmin(body) {
+     if (result.error) throw new Error(`listar partidas: ${result.error.message}`);
+     stores = (result.data || []).filter((r) => r.role === 'admin' && r.supermarket).map((r) => r.supermarket);
+   }
+-  stores = stores.filter((s) => s.status === 'active' || s.status === 'paused')
+-    .map((s) => ({ id: s.id, name: s.name }));
+   return { userId: user.id, stores };
+ }
+ 
+diff --git a/lib/http.js b/lib/http.js
+index f8effbd..66ebdce 100644
+--- a/lib/http.js
++++ b/lib/http.js
+@@ -55,4 +55,13 @@ async function readJson(req, maxBytes = 10_000) {
+   return raw.trim() ? parseBody(raw) : {};
+ }
+ 
+-module.exports = { json, onlyMethod, readJson };
++// Erro interno: o detalhe vai so para o log; a tela recebe uma orientacao.
++function failure(res, tag, err, fallback) {
++  console.error(tag, err.message);
++  const error = /SUPABASE_|chave publicavel/.test(err.message)
++    ? 'Servidor sem configuração do Supabase. Confira as variáveis de ambiente.'
++    : fallback;
++  return json(res, 500, { error });
++}
++
++module.exports = { json, onlyMethod, readJson, failure };
+diff --git a/package-lock.json b/package-lock.json
+index 8aead83..f5ef168 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -12,7 +12,7 @@
+         "bcryptjs": "^2.4.3"
+       },
+       "engines": {
+-        "node": ">=20"
++        "node": ">=22"
+       }
+     },
+     "node_modules/@supabase/auth-js": {
+diff --git a/package.json b/package.json
+index 400c7a7..78bc45f 100644
+--- a/package.json
++++ b/package.json
+@@ -5,11 +5,11 @@
+   "description": "Maquininha de cartao simulada, aplicacao independente",
+   "scripts": {
+     "dev": "node server.js",
+-    "check": "node --check server.js && node --check lib/db.js && node --check lib/http.js && node --check lib/access.js && node --check lib/terminal.js && node --check api/terminal.js && node --check api/transactions.js && node --check public/maquininha.js",
++    "check": "node --check server.js && node --check lib/db.js && node --check lib/http.js && node --check test/mock.js && node --check lib/access.js && node --check lib/terminal.js && node --check api/terminal.js && node --check api/transactions.js && node --check public/maquininha.js",
+     "test": "node --test test/api.test.js"
+   },
+   "engines": {
+-    "node": ">=20"
++    "node": ">=22"
+   },
+   "dependencies": {
+     "@supabase/supabase-js": "^2.45.0",
+diff --git a/public/maquininha.js b/public/maquininha.js
+index 3ab56e9..89d35cc 100644
+--- a/public/maquininha.js
++++ b/public/maquininha.js
+@@ -34,9 +34,15 @@ function show(nodes, actions = {}) {
+ }
+ 
+ async function api(url, body) {
+-  const response = await fetch(url, body === undefined ? undefined : {
++  const options = body === undefined ? {} : {
+     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+-  });
++  };
++  let response;
++  try {
++    response = await fetch(url, { ...options, signal: AbortSignal.timeout(15000) });
++  } catch (err) {
++    throw new Error('Sem comunicação com o servidor. Verifique a conexão.');
++  }
+   const data = await response.json().catch(() => ({}));
+   if (!response.ok) {
+     const error = new Error(data.error || 'Falha na comunicação.');
+@@ -46,6 +52,20 @@ async function api(url, body) {
+   return data;
+ }
+ 
++// Ignora toques repetidos enquanto a acao ainda esta em andamento.
++function once(action) {
++  let busy = false;
++  return async () => {
++    if (busy) return;
++    busy = true;
++    try {
++      await action();
++    } finally {
++      busy = false;
++    }
++  };
++}
++
+ function fail(err, retry) {
+   return show([el('h1', 'Não foi possível'), el('p', err.message, 'error'),
+     button('Tentar de novo', retry || boot, 'primary'), button('Menu', boot, 'link')], { cancel: boot });
+@@ -78,34 +98,61 @@ function authorize(title, next, back, message) {
+   const pass = el('input');
+   pass.type = 'password';
+   pass.autocomplete = 'off';
+-  const enter = async () => {
++  const enter = once(async () => {
++    const current = screenId;
+     const credentials = { username: user.value, password: pass.value };
+     try {
+-      await next(credentials);
++      await next(credentials, () => current !== screenId);
+     } catch (err) {
+-      authorize(title, next, back, err.message);
++      if (current === screenId) authorize(title, next, back, err.message);
+     }
+-  };
++  });
+   const userLabel = el('label', 'Usuário administrador');
+   userLabel.append(user);
+   const passLabel = el('label', 'Senha do administrador');
+   passLabel.append(pass);
+   show([el('h1', title), el('p', 'Autorização de um administrador da partida.'), userLabel, passLabel,
+     message && el('p', message, 'error'), button('Continuar', enter, 'primary'),
+-    back && button('Voltar', back, 'link')], back ? { enter, cancel: back } : { enter });
++    back && button('Voltar', back, 'link'),
++    !back && button('Gerenciar aparelhos', () => manage(boot), 'link')], back ? { enter, cancel: back } : { enter });
+   user.focus();
+ }
+ 
+-async function chooseStore(credentials) {
++async function chooseStore(credentials, left) {
+   const { stores } = await api('/api/terminal', { action: 'authorize', ...credentials });
++  if (left()) return;
+   if (!stores.length) throw new Error('Esse usuário não administra nenhuma partida.');
+   const select = el('select');
+   select.append(...stores.map((s) => new Option(s.name, s.id)));
+-  const confirm = () => api('/api/terminal', { action: 'link', ...credentials, supermarketId: select.value }).then(boot, fail);
++  const confirm = once(() => api('/api/terminal', { action: 'link', ...credentials, supermarketId: select.value }).then(boot, fail));
+   show([el('h1', 'Escolha a partida'), el('p', 'Todas as operações serão registradas nela.'),
+     select, button('Vincular', confirm, 'primary'), button('Voltar', boot, 'link')], { enter: confirm, cancel: boot });
+ }
+ 
++// Revoga a distancia um aparelho perdido (ou este), com senha de administrador.
++function manage(back) {
++  const list = async (credentials, left) => {
++    const { terminals } = await api('/api/terminal', { action: 'list', ...credentials });
++    if (left()) return;
++    const items = terminals.map((t) => {
++      const item = button('', () => ask(t), 'item');
++      item.append(el('span', `${t.code}${t.current ? ' (este)' : ''} · ${t.supermarket}`),
++        el('span', new Date(t.createdAt).toLocaleDateString('pt-BR')));
++      return item;
++    });
++    function ask(t) {
++      const again = once(() => list(credentials, () => false).catch(fail));
++      const revoke = once(() => api('/api/terminal', { action: 'revoke', ...credentials, terminalId: t.id })
++        .then(() => (t.current ? boot() : again()), fail));
++      show([el('h1', `Revogar ${t.code}?`), el('p', `${t.supermarket}. O aparelho deixa de operar.`),
++        button('Revogar', revoke, 'primary'), button('Voltar', again)], { cancel: again });
++    }
++    show([el('h1', 'Aparelhos ativos'), !items.length && el('p', 'Nenhum aparelho ativo nas suas partidas.'),
++      ...items, button('Voltar', back)], { cancel: back });
++  };
++  authorize('Gerenciar aparelhos', list, back);
++}
++
+ function menu() {
+   sale = null;
+   const unlink = () => authorize('Desvincular aparelho', async (credentials) => {
+@@ -116,7 +163,8 @@ function menu() {
+     !terminal.active && el('p', 'Partida não está ativa: somente consulta.', 'error'),
+     terminal.active && button('Nova venda', () => amount(0), 'primary'),
+     button('Histórico e comprovantes', () => history(1)),
+-    button('Desvincular aparelho', unlink, 'link')
++    button('Desvincular aparelho', unlink, 'link'),
++    button('Gerenciar aparelhos', () => manage(menu), 'link')
+   ], terminal.active ? { enter: () => amount(0) } : {});
+ }
+ 
+@@ -180,7 +228,10 @@ async function send(payload) {
+       new Promise((resolve) => setTimeout(resolve, 900))]);
+     if (current === screenId) result(transaction);
+   } catch (err) {
+-    if (current === screenId) fail(err, () => send(payload)); // mesmo requestId: nao duplica
++    if (current !== screenId) return;
++    const unknown = !err.status || err.status >= 500;
++    fail(unknown ? new Error('Não foi possível confirmar a operação. Tentar de novo não duplica.') : err,
++      () => send(payload)); // mesmo requestId
+   }
+ }
+ 
+@@ -203,8 +254,11 @@ function receipt(t, back) {
+ }
+ 
+ async function history(page) {
++  show([el('p', 'Carregando...'), button('Voltar', menu, 'link')], { cancel: menu });
++  const current = screenId;
+   try {
+     const data = await api(`/api/transactions?page=${page}`);
++    if (current !== screenId) return; // o operador ja saiu do historico
+     const last = Math.max(1, Math.ceil(data.total / data.pageSize));
+     const items = data.transactions.map((t) => {
+       const item = button('', () => receipt(t, () => history(page)), 'item');
+@@ -218,7 +272,7 @@ async function history(page) {
+     show([el('h1', 'Histórico'), !items.length && el('p', 'Nenhuma operação registrada.'), ...items,
+       items.length > 0 && el('p', `Página ${page} de ${last}`), nav, button('Voltar', menu)], { cancel: menu });
+   } catch (err) {
+-    fail(err, () => history(page));
++    if (current === screenId) fail(err, () => history(page));
+   }
+ }
+ 
+diff --git a/sql/002_auth_attempts.sql b/sql/002_auth_attempts.sql
+new file mode 100644
+index 0000000..da8fc34
+--- /dev/null
++++ b/sql/002_auth_attempts.sql
+@@ -0,0 +1,28 @@
++-- =============================================================
++-- Maquininha - Etapa 08C: limite de tentativas da senha de administrador
++-- Requisito: sql/001_maquininha.sql ja executado.
++-- Como executar: Supabase > SQL Editor > cole tudo > Run.
++-- Nao altera nem apaga tabelas ou registros existentes. Pode repetir.
++-- =============================================================
++begin;
++
++create table if not exists public.card_auth_attempts (
++  id         bigint generated always as identity primary key,
++  username   text        not null,
++  ip_hash    text        not null,
++  created_at timestamptz not null default now()
++);
++
++create index if not exists card_auth_attempts_user_idx
++  on public.card_auth_attempts (username, created_at);
++create index if not exists card_auth_attempts_ip_idx
++  on public.card_auth_attempts (ip_hash, created_at);
++
++-- Acesso somente pelo backend.
++alter table public.card_auth_attempts enable row level security;
++revoke all on table public.card_auth_attempts from public, anon, authenticated, service_role;
++grant select, insert, delete on table public.card_auth_attempts to service_role;
++
++commit;
++
++notify pgrst, 'reload schema';
+diff --git a/test/api.test.js b/test/api.test.js
+index 8229b47..21898ff 100644
+--- a/test/api.test.js
++++ b/test/api.test.js
+@@ -80,3 +80,39 @@ test('desvincular exige administrador e invalida o aparelho', async () => {
+   assert.equal((await unlink('chefe')).status, 200);
+   assert.equal((await call(transactionsApi, { cookie })).status, 403);
+ });
++
++test('partida encerrada: nao vincula, mas permite desvincular', async () => {
++  mock.data.card_auth_attempts.length = 0;
++  const { cookie } = await link('chefe', mock.A);
++  mock.data.supermarkets[0].status = 'closed';
++  assert.equal((await link('chefe', mock.A)).status, 403);
++  const res = await call(terminalApi, { cookie, body: { action: 'unlink', username: 'chefe', password: mock.PASSWORD } });
++  assert.equal(res.status, 200);
++  mock.data.supermarkets[0].status = 'active';
++});
++
++test('revogacao a distancia so nas partidas administradas', async () => {
++  const a = await link('chefe', mock.A);
++  const b = await link('global', mock.B);
++  const list = (await admin('chefe', { action: 'list' })).body.terminals;
++  assert.ok(list.every((t) => t.supermarket === 'Loja A'));
++  const idB = mock.data.card_terminals.at(-1).id;
++  assert.equal((await admin('chefe', { action: 'revoke', terminalId: idB })).status, 404);
++  assert.equal((await admin('jogador', { action: 'revoke', terminalId: idB })).status, 404);
++  for (const t of list) assert.equal((await admin('chefe', { action: 'revoke', terminalId: t.id })).status, 200);
++  assert.equal((await call(transactionsApi, { cookie: a.cookie })).status, 403);
++  assert.equal((await call(transactionsApi, { cookie: b.cookie })).status, 200);
++});
++
++test('limite de tentativas: 5 erros por usuario, inclusive simultaneos', async () => {
++  mock.data.card_auth_attempts.length = 0;
++  const wrong = () => call(terminalApi, { body: { action: 'authorize', username: 'chefe', password: 'errada' } });
++  const codes = await Promise.all(Array.from({ length: 12 }, wrong));
++  assert.ok(codes.filter((r) => r.status === 401).length <= 5);
++  for (let i = 0; i < 6; i += 1) await wrong();
++  assert.equal((await admin('chefe', { action: 'authorize' })).status, 429);
++  assert.ok(mock.data.card_auth_attempts.length <= 5);
++  assert.equal((await admin('global', { action: 'authorize' })).status, 200);
++  mock.data.card_auth_attempts.forEach((r) => { r.created_at = '2000-01-01T00:00:00.000Z'; });
++  assert.equal((await admin('chefe', { action: 'authorize' })).status, 200);
++});
+diff --git a/test/mock.js b/test/mock.js
+index ec2350a..949f3f6 100644
+--- a/test/mock.js
++++ b/test/mock.js
+@@ -16,7 +16,8 @@ const data = {
+   supermarket_members: [{ supermarket_id: A, user_id: 'chefe', role: 'admin' },
+     { supermarket_id: A, user_id: 'jogador', role: 'player' }],
+   card_terminals: [],
+-  card_transactions: []
++  card_transactions: [],
++  card_auth_attempts: []
+ };
+ 
+ function from(table) {
+@@ -24,9 +25,14 @@ function from(table) {
+   let inserted = null;
+   let patch = null;
+   let range = null;
++  let removing = false;
+   const rows = () => data[table].filter((r) => filters.every((f) => f(r)));
+   const run = () => {
+     if (inserted) return { data: inserted, error: null };
++    if (removing) {
++      data[table] = data[table].filter((r) => !filters.every((f) => f(r)));
++      return { data: null, error: null };
++    }
+     if (patch) rows().forEach((r) => Object.assign(r, patch));
+     let list = rows();
+     // vinculo com a partida embutida, usado por listSupermarkets
+@@ -42,6 +48,11 @@ function from(table) {
+     select: () => q,
+     order: () => q,
+     eq: (key, value) => { filters.push((r) => r[key] === value); return q; },
++    in: (key, values) => { filters.push((r) => values.includes(r[key])); return q; },
++    is: (key, value) => { filters.push((r) => (r[key] ?? null) === value); return q; },
++    gte: (key, value) => { filters.push((r) => r[key] >= value); return q; },
++    lt: (key, value) => { filters.push((r) => r[key] < value); return q; },
++    delete: () => { removing = true; return q; },
+     range: (a, b) => { range = [a, b]; return q; },
+     insert: (row) => {
+       inserted = { id: randomUUID(), nsu: data[table].length + 1, created_at: new Date().toISOString(), ...row };

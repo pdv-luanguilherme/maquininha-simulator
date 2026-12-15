@@ -80,3 +80,39 @@ test('desvincular exige administrador e invalida o aparelho', async () => {
   assert.equal((await unlink('chefe')).status, 200);
   assert.equal((await call(transactionsApi, { cookie })).status, 403);
 });
+
+test('partida encerrada: nao vincula, mas permite desvincular', async () => {
+  mock.data.card_auth_attempts.length = 0;
+  const { cookie } = await link('chefe', mock.A);
+  mock.data.supermarkets[0].status = 'closed';
+  assert.equal((await link('chefe', mock.A)).status, 403);
+  const res = await call(terminalApi, { cookie, body: { action: 'unlink', username: 'chefe', password: mock.PASSWORD } });
+  assert.equal(res.status, 200);
+  mock.data.supermarkets[0].status = 'active';
+});
+
+test('revogacao a distancia so nas partidas administradas', async () => {
+  const a = await link('chefe', mock.A);
+  const b = await link('global', mock.B);
+  const list = (await admin('chefe', { action: 'list' })).body.terminals;
+  assert.ok(list.every((t) => t.supermarket === 'Loja A'));
+  const idB = mock.data.card_terminals.at(-1).id;
+  assert.equal((await admin('chefe', { action: 'revoke', terminalId: idB })).status, 404);
+  assert.equal((await admin('jogador', { action: 'revoke', terminalId: idB })).status, 404);
+  for (const t of list) assert.equal((await admin('chefe', { action: 'revoke', terminalId: t.id })).status, 200);
+  assert.equal((await call(transactionsApi, { cookie: a.cookie })).status, 403);
+  assert.equal((await call(transactionsApi, { cookie: b.cookie })).status, 200);
+});
+
+test('limite de tentativas: 5 erros por usuario, inclusive simultaneos', async () => {
+  mock.data.card_auth_attempts.length = 0;
+  const wrong = () => call(terminalApi, { body: { action: 'authorize', username: 'chefe', password: 'errada' } });
+  const codes = await Promise.all(Array.from({ length: 12 }, wrong));
+  assert.ok(codes.filter((r) => r.status === 401).length <= 5);
+  for (let i = 0; i < 6; i += 1) await wrong();
+  assert.equal((await admin('chefe', { action: 'authorize' })).status, 429);
+  assert.ok(mock.data.card_auth_attempts.length <= 5);
+  assert.equal((await admin('global', { action: 'authorize' })).status, 200);
+  mock.data.card_auth_attempts.forEach((r) => { r.created_at = '2000-01-01T00:00:00.000Z'; });
+  assert.equal((await admin('chefe', { action: 'authorize' })).status, 200);
+});
